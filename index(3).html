@@ -1,0 +1,1651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Pearl Oasis — Gold Calculator</title>
+  <meta name="description" content="Live BAJUS gold price calculator for Pearl Oasis Jewellers, Gulshan-1 Dhaka."/>
+  <meta name="theme-color" content="#0A1128"/>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <style>
+    html,body{margin:0;padding:0;min-height:100%;background:#0A1128;}
+    #root{min-height:100vh;}
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React + ReactDOM (production) -->
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script>
+const {
+  useState,
+  useMemo,
+  useEffect,
+  useRef
+} = React;
+
+// ── Constants ────────────────────────────────────────────────
+const G_PER_UNIT = {
+  g: 1,
+  bhori: 11.664
+};
+const UNIT_LABEL = {
+  g: "Grams",
+  bhori: "Bhori"
+};
+const G_PER_POINT = 11.664 / 960;
+const G_PER_BHORI = 11.664;
+const LIVE_KEY = {
+  "22K": "k22",
+  "21K": "k21",
+  "18K": "k18",
+  "Sonaton": "sonaton"
+};
+
+// Accurate fallback — updated whenever BAJUS changes
+const FALLBACK = {
+  k22: 218350,
+  k21: 208435,
+  k18: 178692,
+  sonaton: 145508,
+  date: "12 Jun 2026"
+};
+
+// ── Fetch live BAJUS rates ─────────────────────────────────────
+// Primary: goldr.org data-attribute injection API (their official method).
+//   Hidden <i data="22k-1bhori-dam"> tags are injected into the DOM; goldr's
+//   price.js + price.ultra.js scripts populate their textContent automatically.
+// Fallback: fetch goldr.org page via CORS proxy and parse the HTML table.
+
+// Inject goldr scripts once (idempotent)
+let goldrScriptsLoaded = false;
+function ensureGoldrScripts() {
+  if (goldrScriptsLoaded) return;
+  goldrScriptsLoaded = true;
+  ["https://www.goldr.org/price.js?gtm", "https://www.goldr.org/price.ultra.js"].forEach(src => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.async = true;
+    document.body.appendChild(s);
+  });
+}
+
+// Create hidden sensor elements for the data-attribute API
+function ensureGoldrSensors() {
+  if (document.getElementById("goldr-sensors")) return;
+  const wrap = document.createElement("div");
+  wrap.id = "goldr-sensors";
+  wrap.style.cssText = "position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;";
+  // priceTable is required for price.js to initialise
+  wrap.innerHTML = `
+        <div id="priceTable"></div>
+        <i data="22k-1bhori-dam" id="g-k22b"></i>
+        <i data="21k-1bhori-dam" id="g-k21b"></i>
+        <i data="18k-1bhori-dam" id="g-k18b"></i>
+        <i data="old-1bhori-dam" id="g-sonb"></i>
+      `;
+  document.body.appendChild(wrap);
+}
+
+// Read values populated by goldr scripts
+function readGoldrSensors() {
+  const read = id => {
+    const el = document.getElementById(id);
+    if (!el) return 0;
+    const n = parseInt((el.textContent || "").replace(/[^0-9]/g, ""), 10);
+    return isFinite(n) && n >= 100000 ? n : 0;
+  };
+  const k22 = read("g-k22b");
+  if (!k22) throw new Error("sensors not populated yet");
+  const k21 = read("g-k21b") || Math.round(k22 * 0.9546);
+  const k18 = read("g-k18b") || Math.round(k22 * 0.8184);
+  const son = read("g-sonb") || Math.round(k18 * 0.815);
+  const today = new Date();
+  const M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const date = `${String(today.getDate()).padStart(2, "0")} ${M[today.getMonth()]} ${today.getFullYear()}`;
+  return {
+    k22,
+    k21,
+    k18,
+    sonaton: son,
+    date
+  };
+}
+
+// Wait up to maxMs for goldr scripts to populate the sensor elements
+function waitForGoldrSensors(maxMs = 8000) {
+  return new Promise((resolve, reject) => {
+    try {
+      return resolve(readGoldrSensors());
+    } catch (_) {}
+    const deadline = setTimeout(() => {
+      obs.disconnect();
+      try {
+        resolve(readGoldrSensors());
+      } catch (e) {
+        reject(e);
+      }
+    }, maxMs);
+    // Watch body broadly — price.ultra.js may touch elements outside our wrapper
+    const obs = new MutationObserver(() => {
+      try {
+        const r = readGoldrSensors();
+        obs.disconnect();
+        clearTimeout(deadline);
+        resolve(r);
+      } catch (_) {}
+    });
+    obs.observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true
+    });
+  });
+}
+
+// CORS-proxy fallback: fetch goldr.org HTML and parse the price table
+function parseBajusHtml(html) {
+  const text = html.replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ");
+  const nums = [...text.matchAll(/\b[\d,]{6,9}\b/g)].map(m => parseInt(m[0].replace(/,/g, ""), 10)).filter(n => n >= 100000 && n <= 700000);
+  if (nums.length < 1) throw new Error("no bhori-range numbers found");
+  const [k22, k21, k18, son] = nums;
+  const today = new Date();
+  const M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const date = `${String(today.getDate()).padStart(2, "0")} ${M[today.getMonth()]} ${today.getFullYear()}`;
+  return {
+    k22,
+    k21: k21 || Math.round(k22 * 0.9546),
+    k18: k18 || Math.round(k22 * 0.8184),
+    sonaton: son || Math.round((k18 || Math.round(k22 * 0.8184)) * 0.815),
+    date
+  };
+}
+async function fetchViaProxy() {
+  const target = "https://www.goldr.org/";
+  // Each entry: [url, isJsonWrapper]
+  // allorigins returns { contents: "html" }, others return raw HTML
+  const proxies = [[`https://api.allorigins.win/get?url=${encodeURIComponent(target)}`, true], [`https://corsproxy.io/?url=${encodeURIComponent(target)}`, false], [`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`, false], [`https://thingproxy.freeboard.io/fetch/${target}`, false]];
+  for (const [proxyUrl, isJson] of proxies) {
+    try {
+      const res = await fetch(proxyUrl, {
+        signal: (function(){ const c = new AbortController(); setTimeout(() => c.abort(), 8000); return c.signal; })()
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      let html = text;
+      if (isJson) {
+        try {
+          const d = JSON.parse(text);
+          if (d && d.contents) html = d.contents;
+        } catch (_) {}
+      }
+      if (!html || html.length < 200) continue;
+      const result = parseBajusHtml(html);
+      if (result.k22 > 0) return result;
+    } catch (_) {}
+  }
+  throw new Error("all proxies failed");
+}
+
+// Master fetch: try the data-attribute API, fall back to CORS proxy
+async function fetchGoldRates() {
+  ensureGoldrSensors();
+  ensureGoldrScripts();
+  try {
+    return await waitForGoldrSensors(9000);
+  } catch (_) {
+    return await fetchViaProxy();
+  }
+}
+
+// ── Helpers ──────────────────────────────────────────────────
+const tradToGrams = (b, a, r, p) => ((parseFloat(b) || 0) * 960 + (parseFloat(a) || 0) * 60 + (parseFloat(r) || 0) * 10 + (parseFloat(p) || 0)) * G_PER_POINT;
+function gramsToTraditional(grams) {
+  let pts = Math.round(grams / G_PER_POINT);
+  const bhori = Math.floor(pts / 960);
+  pts %= 960;
+  const ana = Math.floor(pts / 60);
+  pts %= 60;
+  const roti = Math.floor(pts / 10);
+  const point = pts % 10;
+  return {
+    bhori,
+    ana,
+    roti,
+    point
+  };
+}
+const fmt = (n, dp = 4) => !isFinite(n) ? "0" : parseFloat(n.toFixed(dp)).toLocaleString("en-US", {
+  maximumFractionDigits: dp
+});
+
+// Lakh number formatting
+const taka = n => {
+  if (!isFinite(n)) return "0";
+  const v = Math.round(n);
+  if (v < 1000) return String(v);
+  const s = String(v);
+  const last3 = s.slice(-3);
+  const rest = s.slice(0, -3);
+  if (!rest) return last3;
+  const groups = [];
+  let rem = rest;
+  while (rem.length > 2) {
+    groups.unshift(rem.slice(-2));
+    rem = rem.slice(0, -2);
+  }
+  if (rem) groups.unshift(rem);
+  return groups.join(",") + "," + last3;
+};
+
+// ── Historical Data — BAJUS 22K per bhori (BDT), 1975–2026, quarterly ──
+// Pre-2007 values are informed estimates based on international XAU/USD spot
+// prices translated through historical BDT/USD exchange rates and BAJUS premium.
+// 2007–2026 anchored to known BAJUS published rates.
+const HIST_DATA = [
+// 1970s — taka was pegged/near-pegged; gold was very cheap in BDT terms
+{
+  label: "1975 Q1",
+  bhori22: 980
+}, {
+  label: "1975 Q3",
+  bhori22: 1050
+}, {
+  label: "1976 Q1",
+  bhori22: 1120
+}, {
+  label: "1976 Q3",
+  bhori22: 1190
+}, {
+  label: "1977 Q1",
+  bhori22: 1280
+}, {
+  label: "1977 Q3",
+  bhori22: 1380
+}, {
+  label: "1978 Q1",
+  bhori22: 1510
+}, {
+  label: "1978 Q3",
+  bhori22: 1720
+},
+// 1979–1980 — global gold spike (oil crisis, USSR invasion of Afghanistan)
+{
+  label: "1979 Q1",
+  bhori22: 2100
+}, {
+  label: "1979 Q3",
+  bhori22: 3800
+}, {
+  label: "1980 Q1",
+  bhori22: 5600
+},
+// peak of the 1980 gold bubble
+{
+  label: "1980 Q3",
+  bhori22: 4200
+},
+// 1981–1985 — gold crash, taka depreciating vs USD (BAJUS rates rising despite lower XAU)
+{
+  label: "1981 Q1",
+  bhori22: 3600
+}, {
+  label: "1981 Q3",
+  bhori22: 3100
+}, {
+  label: "1982 Q1",
+  bhori22: 2900
+}, {
+  label: "1982 Q3",
+  bhori22: 2750
+}, {
+  label: "1983 Q1",
+  bhori22: 2680
+}, {
+  label: "1983 Q3",
+  bhori22: 2600
+}, {
+  label: "1984 Q1",
+  bhori22: 2540
+}, {
+  label: "1984 Q3",
+  bhori22: 2480
+}, {
+  label: "1985 Q1",
+  bhori22: 2420
+}, {
+  label: "1985 Q3",
+  bhori22: 2380
+},
+// 1986–1995 — slow drift, taka weakening, gold roughly flat in USD
+{
+  label: "1986 Q1",
+  bhori22: 2600
+}, {
+  label: "1986 Q3",
+  bhori22: 2750
+}, {
+  label: "1987 Q1",
+  bhori22: 2900
+}, {
+  label: "1987 Q3",
+  bhori22: 3050
+}, {
+  label: "1988 Q1",
+  bhori22: 3200
+}, {
+  label: "1988 Q3",
+  bhori22: 3350
+}, {
+  label: "1989 Q1",
+  bhori22: 3400
+}, {
+  label: "1989 Q3",
+  bhori22: 3480
+}, {
+  label: "1990 Q1",
+  bhori22: 3700
+}, {
+  label: "1990 Q3",
+  bhori22: 4100
+},
+// Gulf War spike
+{
+  label: "1991 Q1",
+  bhori22: 3900
+}, {
+  label: "1991 Q3",
+  bhori22: 3750
+}, {
+  label: "1992 Q1",
+  bhori22: 3600
+}, {
+  label: "1992 Q3",
+  bhori22: 3550
+}, {
+  label: "1993 Q1",
+  bhori22: 3480
+}, {
+  label: "1993 Q3",
+  bhori22: 3520
+}, {
+  label: "1994 Q1",
+  bhori22: 3700
+}, {
+  label: "1994 Q3",
+  bhori22: 4000
+}, {
+  label: "1995 Q1",
+  bhori22: 4200
+}, {
+  label: "1995 Q3",
+  bhori22: 4100
+},
+// 1996–2001 — gold bear market in USD, taka depreciating, net flat in BDT
+{
+  label: "1996 Q1",
+  bhori22: 4150
+}, {
+  label: "1996 Q3",
+  bhori22: 4050
+}, {
+  label: "1997 Q1",
+  bhori22: 3900
+}, {
+  label: "1997 Q3",
+  bhori22: 3750
+}, {
+  label: "1998 Q1",
+  bhori22: 3700
+}, {
+  label: "1998 Q3",
+  bhori22: 4200
+},
+// BDT weakened during Asia crisis
+{
+  label: "1999 Q1",
+  bhori22: 4000
+}, {
+  label: "1999 Q3",
+  bhori22: 3850
+}, {
+  label: "2000 Q1",
+  bhori22: 3800
+}, {
+  label: "2000 Q3",
+  bhori22: 3750
+}, {
+  label: "2001 Q1",
+  bhori22: 3900
+}, {
+  label: "2001 Q3",
+  bhori22: 4400
+},
+// 9/11 safe-haven spike
+// 2002–2006 — gold bull market begins
+{
+  label: "2002 Q1",
+  bhori22: 5200
+}, {
+  label: "2002 Q3",
+  bhori22: 5800
+}, {
+  label: "2003 Q1",
+  bhori22: 6400
+}, {
+  label: "2003 Q3",
+  bhori22: 7100
+}, {
+  label: "2004 Q1",
+  bhori22: 8200
+}, {
+  label: "2004 Q3",
+  bhori22: 9000
+}, {
+  label: "2005 Q1",
+  bhori22: 9800
+}, {
+  label: "2005 Q3",
+  bhori22: 10800
+}, {
+  label: "2006 Q1",
+  bhori22: 13200
+}, {
+  label: "2006 Q3",
+  bhori22: 15600
+},
+// 2007–2026 — anchored BAJUS data, quarterly interpolation
+{
+  label: "2007 Q1",
+  bhori22: 17500
+}, {
+  label: "2007 Q3",
+  bhori22: 19934
+}, {
+  label: "2008 Q1",
+  bhori22: 23500
+}, {
+  label: "2008 Q3",
+  bhori22: 27469
+}, {
+  label: "2009 Q1",
+  bhori22: 29000
+}, {
+  label: "2009 Q3",
+  bhori22: 32892
+}, {
+  label: "2010 Q1",
+  bhori22: 36000
+}, {
+  label: "2010 Q3",
+  bhori22: 40299
+}, {
+  label: "2011 Q1",
+  bhori22: 48000
+}, {
+  label: "2011 Q3",
+  bhori22: 57795
+}, {
+  label: "2012 Q1",
+  bhori22: 60653
+}, {
+  label: "2012 Q3",
+  bhori22: 59200
+}, {
+  label: "2013 Q1",
+  bhori22: 56000
+}, {
+  label: "2013 Q3",
+  bhori22: 52313
+}, {
+  label: "2014 Q1",
+  bhori22: 50400
+}, {
+  label: "2014 Q3",
+  bhori22: 48406
+}, {
+  label: "2015 Q1",
+  bhori22: 46800
+}, {
+  label: "2015 Q3",
+  bhori22: 44521
+}, {
+  label: "2016 Q1",
+  bhori22: 46000
+}, {
+  label: "2016 Q3",
+  bhori22: 47414
+}, {
+  label: "2017 Q1",
+  bhori22: 48500
+}, {
+  label: "2017 Q3",
+  bhori22: 50155
+}, {
+  label: "2018 Q1",
+  bhori22: 51200
+}, {
+  label: "2018 Q3",
+  bhori22: 52255
+}, {
+  label: "2019 Q1",
+  bhori22: 54000
+}, {
+  label: "2019 Q3",
+  bhori22: 58028
+}, {
+  label: "2020 Q1",
+  bhori22: 64000
+}, {
+  label: "2020 Q3",
+  bhori22: 77216
+}, {
+  label: "2021 Q1",
+  bhori22: 70000
+}, {
+  label: "2021 Q3",
+  bhori22: 58320
+}, {
+  label: "2022 Q1",
+  bhori22: 72000
+}, {
+  label: "2022 Q3",
+  bhori22: 87247
+}, {
+  label: "2023 Q1",
+  bhori22: 96000
+}, {
+  label: "2023 Q3",
+  bhori22: 109875
+}, {
+  label: "2024 Q1",
+  bhori22: 124000
+}, {
+  label: "2024 Q3",
+  bhori22: 140061
+}, {
+  label: "2025 Q1",
+  bhori22: 162000
+}, {
+  label: "2025 Q3",
+  bhori22: 189622
+}, {
+  label: "2026 Q1",
+  bhori22: 210000
+}, {
+  label: "2026 Q2",
+  bhori22: 218350
+} // current — updated by live fetch
+];
+
+// ── Social Links ─────────────────────────────────────────────
+const SOCIAL = [{
+  href: "https://www.facebook.com/theoasisjewellers",
+  label: "Facebook",
+  bg: "#1877F2",
+  icon: /*#__PURE__*/React.createElement("svg", {
+    width: "40",
+    height: "40",
+    viewBox: "0 0 24 24",
+    fill: "white"
+  }, /*#__PURE__*/React.createElement("path", {
+    d: "M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"
+  }))
+}, {
+  href: "https://www.instagram.com/thepearloasisjewellers/",
+  label: "Instagram",
+  isIg: true,
+  icon: /*#__PURE__*/React.createElement("svg", {
+    width: "40",
+    height: "40",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "white",
+    strokeWidth: "1.75",
+    strokeLinecap: "round",
+    strokeLinejoin: "round"
+  }, /*#__PURE__*/React.createElement("rect", {
+    x: "2",
+    y: "2",
+    width: "20",
+    height: "20",
+    rx: "5",
+    ry: "5"
+  }), /*#__PURE__*/React.createElement("circle", {
+    cx: "12",
+    cy: "12",
+    r: "4"
+  }), /*#__PURE__*/React.createElement("circle", {
+    cx: "17.5",
+    cy: "6.5",
+    r: "1.2",
+    fill: "white",
+    stroke: "none"
+  }))
+}, {
+  href: "https://wa.me/8801892411397",
+  label: "WhatsApp",
+  bg: "#25D366",
+  icon: /*#__PURE__*/React.createElement("svg", {
+    width: "40",
+    height: "40",
+    viewBox: "0 0 24 24",
+    fill: "white"
+  }, /*#__PURE__*/React.createElement("path", {
+    d: "M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 0 1 2.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413z"
+  }))
+}];
+
+// ── Components ───────────────────────────────────────────────
+function SocialBar() {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "social-bar"
+  }, SOCIAL.map(s => /*#__PURE__*/React.createElement("a", {
+    key: s.label,
+    href: s.href,
+    target: "_blank",
+    rel: "noopener noreferrer",
+    className: "social-btn" + (s.isIg ? " social-ig" : ""),
+    style: s.isIg ? {} : {
+      background: s.bg
+    },
+    "aria-label": s.label
+  }, s.icon)));
+}
+function Seg({
+  value,
+  set,
+  options,
+  className
+}) {
+  const activeIdx = options.findIndex(o => o.v === value);
+  const pillW = 100 / options.length;
+  return /*#__PURE__*/React.createElement("div", {
+    className: "seg" + (className ? " " + className : "")
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "seg-pill",
+    style: {
+      width: `calc(${pillW}% - 6px)`,
+      transform: `translateX(calc(${activeIdx * 100}% + ${activeIdx * 6}px))`
+    }
+  }), options.map(o => /*#__PURE__*/React.createElement("button", {
+    key: o.v,
+    className: "seg-btn" + (value === o.v ? " on" : ""),
+    onClick: () => set(o.v)
+  }, o.label)));
+}
+function Quad({
+  fields
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "quad"
+  }, fields.map(([lab, v, set]) => /*#__PURE__*/React.createElement("div", {
+    key: lab
+  }, /*#__PURE__*/React.createElement("input", {
+    className: "qin",
+    inputMode: "numeric",
+    value: v,
+    onChange: e => set(e.target.value),
+    placeholder: "0"
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "qu"
+  }, lab))));
+}
+function AnimCard({
+  tabKey,
+  children
+}) {
+  const ref = useRef(null);
+  const prevKey = useRef(null);
+  useEffect(() => {
+    if (prevKey.current === tabKey) return;
+    prevKey.current = tabKey;
+    const el = ref.current;
+    if (!el) return;
+    el.classList.remove("card-enter");
+    void el.offsetWidth;
+    el.classList.add("card-enter");
+  }, [tabKey]);
+  return /*#__PURE__*/React.createElement("div", {
+    ref: ref,
+    className: "card"
+  }, children);
+}
+function GoldChart({
+  liveK22
+}) {
+  const [tf, setTf] = useState("all");
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
+
+  // Inject live bhori rate into last data point
+  const allData = useMemo(() => HIST_DATA.map((d, i) => i === HIST_DATA.length - 1 ? {
+    ...d,
+    bhori22: liveK22 > 0 ? liveK22 : d.bhori22,
+    isLive: true
+  } : d), [liveK22]);
+  const data = useMemo(() => {
+    const cuts = {
+      "1y": 2025,
+      "5y": 2022,
+      "10y": 2017,
+      "25y": 2002,
+      all: 0
+    };
+    const cut = cuts[tf] || 0;
+    return allData.filter(d => parseInt(d.label) >= cut);
+  }, [tf, allData]);
+
+  // Period summary stats
+  const firstVal = data.length ? data[0].bhori22 : 1;
+  const lastVal = data.length ? data[data.length - 1].bhori22 : 1;
+  const change = lastVal - firstVal;
+  const changePct = (change / firstVal * 100).toFixed(1);
+  const isUp = change >= 0;
+
+  // Fixed SVG dimensions
+  const W = 420,
+    H = 210,
+    PL = 54,
+    PR = 10,
+    PT = 14,
+    PB = 32;
+  const chartW = W - PL - PR;
+  const chartH = H - PT - PB;
+  const vals = data.map(d => d.bhori22);
+  const maxV = Math.max(...vals);
+  const minV = Math.min(...vals);
+  const vSpan = maxV - minV || maxV * 0.2;
+  const rangeMin = Math.max(0, minV - vSpan * 0.1);
+  const rangeMax = maxV + vSpan * 0.1;
+  const rangeSpan = rangeMax - rangeMin;
+  const xScale = i => PL + i / Math.max(data.length - 1, 1) * chartW;
+  const yScale = v => PT + chartH - (v - rangeMin) / rangeSpan * chartH;
+  const yTicks = [0, 1, 2, 3].map(i => Math.round(rangeMin + i / 3 * rangeSpan));
+  const fmtTick = v => v >= 1000 ? `${Math.round(v / 1000)}k` : String(v);
+  const pts = data.map((d, i) => `${xScale(i).toFixed(1)},${yScale(d.bhori22).toFixed(1)}`).join(" ");
+  const areaPath = data.length > 1 ? `M ${xScale(0).toFixed(1)} ${(PT + chartH).toFixed(1)} ` + data.map((d, i) => `L ${xScale(i).toFixed(1)} ${yScale(d.bhori22).toFixed(1)}`).join(" ") + ` L ${xScale(data.length - 1).toFixed(1)} ${(PT + chartH).toFixed(1)} Z` : "";
+
+  // X-label spacing — adapt to data density
+  const showEvery = data.length <= 4 ? 1 : data.length <= 12 ? 2 : data.length <= 24 ? 4 : data.length <= 48 ? 8 : 16;
+  const findNearest = mx => {
+    let best = null,
+      bestDist = Infinity;
+    data.forEach((_, i) => {
+      const dx = Math.abs(xScale(i) - mx);
+      if (dx < bestDist) {
+        bestDist = dx;
+        best = i;
+      }
+    });
+    return bestDist < 32 ? best : null;
+  };
+  const handleMove = mx => setHover(findNearest(mx));
+  const onMouseMove = e => {
+    const r = svgRef.current?.getBoundingClientRect();
+    if (!r) return;
+    handleMove((e.clientX - r.left) * (W / r.width));
+  };
+  const onTouchMove = e => {
+    e.preventDefault();
+    const r = svgRef.current?.getBoundingClientRect();
+    if (!r) return;
+    handleMove((e.touches[0].clientX - r.left) * (W / r.width));
+  };
+
+  // Hover values
+  const hd = hover !== null ? data[hover] : null;
+  const hVal = hd?.bhori22 ?? null;
+  const hPrev = hover !== null && hover > 0 ? data[hover - 1].bhori22 : null;
+  const hChg = hVal !== null && hPrev !== null ? hVal - hPrev : null;
+  const hChgPct = hChg !== null && hPrev ? (hChg / hPrev * 100).toFixed(1) : null;
+
+  // Rich tooltip: label + price + change
+  // Tooltip card: 3 lines — label, price, Δ vs previous
+  const ttW = 88,
+    ttH = 46;
+  const ttX = hover !== null ? Math.min(Math.max(xScale(hover) - ttW / 2, PL - 4), W - PR - ttW + 4) : 0;
+  const ttY = hover !== null ? Math.max(yScale(data[hover].bhori22) - ttH - 10, PT) : 0;
+  const TF_OPTS = [{
+    v: "1y",
+    label: "1Y"
+  }, {
+    v: "5y",
+    label: "5Y"
+  }, {
+    v: "10y",
+    label: "10Y"
+  }, {
+    v: "25y",
+    label: "25Y"
+  }, {
+    v: "all",
+    label: "All"
+  }];
+  const periodLabel = {
+    "1y": "since 2025",
+    "5y": "since 2022",
+    "10y": "since 2017",
+    "25y": "since 2002",
+    "all": "since 1975"
+  }[tf];
+  return /*#__PURE__*/React.createElement("div", {
+    className: "chart-wrap"
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "flex-end",
+      marginBottom: 10
+    }
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontFamily: "'Cormorant Garamond',serif",
+      fontSize: 28,
+      fontWeight: 700,
+      color: "#E7C46B",
+      fontVariantNumeric: "tabular-nums",
+      lineHeight: 1
+    }
+  }, "\u09F3", taka(hVal !== null ? hVal : lastVal)), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11.5,
+      color: "#BDB09A",
+      marginLeft: 6
+    }
+  }, "/bhori \xB7 22K")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: "right",
+      flexShrink: 0
+    }
+  }, hChg !== null ? /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      fontWeight: 600,
+      color: hChg >= 0 ? "#4CAF7D" : "#E8907A"
+    }
+  }, hChg >= 0 ? "▲" : "▼", " \u09F3", taka(Math.abs(hChg)), hChgPct && /*#__PURE__*/React.createElement("span", {
+    style: {
+      opacity: .7
+    }
+  }, " (", hChg >= 0 ? "+" : "", hChgPct, "%)"), /*#__PURE__*/React.createElement("span", {
+    style: {
+      display: "block",
+      fontSize: 10,
+      color: "#5A6070",
+      fontWeight: 400
+    }
+  }, "vs ", data[hover - 1].label)) : /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      fontWeight: 600,
+      color: isUp ? "#4CAF7D" : "#E8907A"
+    }
+  }, isUp ? "▲" : "▼", " \u09F3", taka(Math.abs(change)), " (", isUp ? "+" : "", changePct, "%)", /*#__PURE__*/React.createElement("span", {
+    style: {
+      display: "block",
+      fontSize: 10,
+      color: "#5A6070",
+      fontWeight: 400,
+      marginTop: 1
+    }
+  }, periodLabel)))), /*#__PURE__*/React.createElement("svg", {
+    ref: svgRef,
+    viewBox: `0 0 ${W} ${H}`,
+    style: {
+      width: "100%",
+      display: "block",
+      cursor: "crosshair",
+      overflow: "visible",
+      userSelect: "none",
+      touchAction: "none"
+    },
+    onMouseMove: onMouseMove,
+    onMouseLeave: () => setHover(null),
+    onTouchMove: onTouchMove,
+    onTouchEnd: () => setHover(null)
+  }, /*#__PURE__*/React.createElement("defs", null, /*#__PURE__*/React.createElement("linearGradient", {
+    id: "cg",
+    x1: "0",
+    y1: "0",
+    x2: "0",
+    y2: "1"
+  }, /*#__PURE__*/React.createElement("stop", {
+    offset: "0%",
+    stopColor: "#C79A45",
+    stopOpacity: "0.25"
+  }), /*#__PURE__*/React.createElement("stop", {
+    offset: "100%",
+    stopColor: "#C79A45",
+    stopOpacity: "0"
+  })), /*#__PURE__*/React.createElement("filter", {
+    id: "gl",
+    x: "-20%",
+    y: "-20%",
+    width: "140%",
+    height: "140%"
+  }, /*#__PURE__*/React.createElement("feGaussianBlur", {
+    stdDeviation: "0.7",
+    result: "b"
+  }), /*#__PURE__*/React.createElement("feMerge", null, /*#__PURE__*/React.createElement("feMergeNode", {
+    in: "b"
+  }), /*#__PURE__*/React.createElement("feMergeNode", {
+    in: "SourceGraphic"
+  }))), /*#__PURE__*/React.createElement("clipPath", {
+    id: "cc"
+  }, /*#__PURE__*/React.createElement("rect", {
+    x: PL,
+    y: PT - 2,
+    width: chartW,
+    height: chartH + 2
+  }))), yTicks.map((v, i) => /*#__PURE__*/React.createElement("g", {
+    key: i
+  }, /*#__PURE__*/React.createElement("line", {
+    x1: PL,
+    y1: yScale(v).toFixed(1),
+    x2: W - PR,
+    y2: yScale(v).toFixed(1),
+    stroke: "#1E3060",
+    strokeWidth: "0.55",
+    strokeDasharray: "3,5"
+  }), /*#__PURE__*/React.createElement("text", {
+    x: PL - 5,
+    y: (yScale(v) + 3.5).toFixed(1),
+    textAnchor: "end",
+    fill: "#3A4A6A",
+    fontSize: "9.5"
+  }, fmtTick(v)))), areaPath && /*#__PURE__*/React.createElement("path", {
+    d: areaPath,
+    fill: "url(#cg)",
+    clipPath: "url(#cc)"
+  }), /*#__PURE__*/React.createElement("polyline", {
+    points: pts,
+    fill: "none",
+    stroke: "#C79A45",
+    strokeWidth: "1.8",
+    strokeLinejoin: "round",
+    strokeLinecap: "round",
+    filter: "url(#gl)",
+    clipPath: "url(#cc)"
+  }), data.map((d, i) => {
+    const isHov = hover === i;
+    const show = data.length <= 30 || isHov || d.isLive;
+    if (!show) return null;
+    return /*#__PURE__*/React.createElement("circle", {
+      key: i,
+      cx: xScale(i).toFixed(1),
+      cy: yScale(d.bhori22).toFixed(1),
+      r: isHov ? 5 : d.isLive ? 3.5 : 2,
+      fill: d.isLive ? "#4CAF7D" : isHov ? "#FFE08A" : "#C79A45",
+      stroke: "#090F20",
+      strokeWidth: isHov ? 1.5 : d.isLive ? 1.2 : 0.7
+    });
+  }), data.map((d, i) => {
+    const isLast = i === data.length - 1;
+    const show = i % showEvery === 0 || isLast;
+    if (!show) return null;
+    // Extract just the year from "2026 Q2" style labels
+    const shortLabel = d.isLive ? "Live" : d.label.split(" ")[0];
+    return /*#__PURE__*/React.createElement("text", {
+      key: i,
+      x: xScale(i).toFixed(1),
+      y: H - 4,
+      textAnchor: "middle",
+      fill: d.isLive ? "#4CAF7D" : "#3A4A6A",
+      fontSize: "8.5",
+      fontWeight: d.isLive ? "700" : "400"
+    }, shortLabel);
+  }), hover !== null && hd && (() => {
+    const cx = parseFloat(xScale(hover).toFixed(1));
+    const cy = parseFloat(yScale(hd.bhori22).toFixed(1));
+    const label = hd.isLive ? "Live · " + hd.label : hd.label;
+    const priceStr = "৳" + taka(hd.bhori22);
+    const chgStr = hChg !== null ? (hChg >= 0 ? "▲ +" : "▼ ") + taka(Math.abs(hChg)) + (hChgPct ? ` (${hChgPct}%)` : "") : null;
+    const chgColor = hChg === null ? "#BDB09A" : hChg >= 0 ? "#4CAF7D" : "#E8907A";
+    return /*#__PURE__*/React.createElement("g", null, /*#__PURE__*/React.createElement("line", {
+      x1: cx,
+      y1: PT,
+      x2: cx,
+      y2: PT + chartH,
+      stroke: "#E7C46B",
+      strokeWidth: "0.8",
+      strokeDasharray: "3,3",
+      opacity: "0.35"
+    }), /*#__PURE__*/React.createElement("g", {
+      transform: `translate(${ttX},${ttY})`
+    }, /*#__PURE__*/React.createElement("rect", {
+      x: "0",
+      y: "0",
+      width: ttW,
+      height: ttH,
+      rx: "5",
+      fill: "#0D1535",
+      stroke: "#C79A45",
+      strokeWidth: "0.8",
+      opacity: "0.97"
+    }), /*#__PURE__*/React.createElement("text", {
+      x: ttW / 2,
+      y: "13",
+      textAnchor: "middle",
+      fill: "#BDB09A",
+      fontSize: "8.5",
+      fontWeight: "500"
+    }, label), /*#__PURE__*/React.createElement("text", {
+      x: ttW / 2,
+      y: "27",
+      textAnchor: "middle",
+      fill: "#E7C46B",
+      fontSize: "11",
+      fontWeight: "700",
+      fontFamily: "'Cormorant Garamond',serif"
+    }, priceStr), chgStr && /*#__PURE__*/React.createElement("text", {
+      x: ttW / 2,
+      y: "40",
+      textAnchor: "middle",
+      fill: chgColor,
+      fontSize: "8",
+      fontWeight: "600"
+    }, chgStr)), /*#__PURE__*/React.createElement("line", {
+      x1: cx,
+      y1: ttY + ttH,
+      x2: cx,
+      y2: cy - 5,
+      stroke: "#C79A45",
+      strokeWidth: "0.5",
+      opacity: "0.3",
+      strokeDasharray: "2,2"
+    }));
+  })()), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "flex-end",
+      gap: 4,
+      marginTop: 8
+    }
+  }, TF_OPTS.map(o => /*#__PURE__*/React.createElement("button", {
+    key: o.v,
+    onClick: () => {
+      setTf(o.v);
+      setHover(null);
+    },
+    style: {
+      border: "1px solid",
+      borderColor: tf === o.v ? "#C79A45" : "#1E3060",
+      background: tf === o.v ? "rgba(199,154,69,.14)" : "transparent",
+      color: tf === o.v ? "#E7C46B" : "#5A6070",
+      borderRadius: 6,
+      padding: "3px 10px",
+      fontSize: 11,
+      fontWeight: 600,
+      cursor: "pointer",
+      fontFamily: "inherit",
+      letterSpacing: ".5px",
+      transition: "all .15s"
+    }
+  }, o.label))));
+}
+
+// ── Main App ─────────────────────────────────────────────────
+function App() {
+  const [tab, setTab] = useState("value");
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setMounted(true), 60);
+    return () => clearTimeout(t);
+  }, []);
+  const [purity, setPurity] = useState("22K");
+  const [wMode, setWMode] = useState("grams");
+  const [g, setG] = useState("");
+  const [b, setB] = useState("");
+  const [a, setA] = useState("");
+  const [rr, setRr] = useState("");
+  const [p, setP] = useState("");
+  const [rateMode, setRateMode] = useState("live");
+  const [rate, setRate] = useState("");
+  const [fromPO, setFromPO] = useState(true);
+  const [action, setAction] = useState("exchange");
+  const [live, setLive] = useState(FALLBACK);
+  const [status, setStatus] = useState("idle");
+  const [fetchedAt, setFetchedAt] = useState(null);
+  const [retryIn, setRetryIn] = useState(null); // countdown seconds
+  const inFlight = useRef(false);
+  const retryTimer = useRef(null);
+  const countTimer = useRef(null);
+  function clearTimers() {
+    if (retryTimer.current) {
+      clearTimeout(retryTimer.current);
+      retryTimer.current = null;
+    }
+    if (countTimer.current) {
+      clearInterval(countTimer.current);
+      countTimer.current = null;
+    }
+  }
+  function startCountdown(secs, onDone) {
+    setRetryIn(secs);
+    let remaining = secs;
+    countTimer.current = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearInterval(countTimer.current);
+        countTimer.current = null;
+        setRetryIn(null);
+        onDone();
+      } else {
+        setRetryIn(remaining);
+      }
+    }, 1000);
+  }
+  function refreshRates() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    clearTimers();
+    setRetryIn(null);
+    setStatus("loading");
+    fetchGoldRates().then(r => {
+      setLive(r);
+      setStatus("ok");
+      setFetchedAt(new Date());
+      inFlight.current = false;
+      startCountdown(15, refreshRates);
+    }).catch(() => {
+      setStatus("error");
+      inFlight.current = false;
+      startCountdown(15, refreshRates);
+    });
+  }
+  useEffect(() => {
+    refreshRates();
+    return clearTimers;
+  }, []);
+  function chooseRateMode(v) {
+    setRateMode(v);
+    if (v === "live" && status !== "loading") refreshRates();
+  }
+  const liveRate = (Number(live[LIVE_KEY[purity]]) || 0) / G_PER_BHORI; // convert bhori→gram for calc
+  const effRate = rateMode === "live" ? liveRate : parseFloat(rate) || 0;
+  const isSonaton = purity === "Sonaton";
+  const est = useMemo(() => {
+    const grams = wMode === "grams" ? parseFloat(g) || 0 : tradToGrams(b, a, rr, p);
+    const m = isSonaton ? 0.83 : action === "exchange" ? fromPO ? 0.90 : 0.83 : 0.83;
+    return {
+      grams,
+      value: grams * effRate * m,
+      deduct: Math.round((1 - m) * 100),
+      exchangePO: grams * effRate * 0.90
+    };
+  }, [wMode, g, b, a, rr, p, effRate, fromPO, action, isSonaton]);
+  const [from, setFrom] = useState("g");
+  const [to, setTo] = useState("bhori");
+  const [cval, setCval] = useState("11.664");
+  const [cb, setCb] = useState("1");
+  const [ca, setCa] = useState("");
+  const [cr, setCr] = useState("");
+  const [cp, setCp] = useState("");
+  const conv = useMemo(() => {
+    const grams = from === "g" ? parseFloat(cval) || 0 : tradToGrams(cb, ca, cr, cp);
+    return {
+      grams,
+      out: grams / G_PER_UNIT[to],
+      trad: gramsToTraditional(grams)
+    };
+  }, [from, to, cval, cb, ca, cr, cp]);
+  const fmtTime = d => d ? d.toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true
+  }) : null;
+  const fmtDate = d => d ? d.toLocaleDateString("en-US", {
+    day: "2-digit",
+    month: "short"
+  }) : null;
+  const fetchTime = fetchedAt ? fmtTime(fetchedAt) : null;
+  const fetchStamp = fetchedAt ? new Date().toDateString() === fetchedAt.toDateString() ? `Today ${fmtTime(fetchedAt)}` : `${fmtDate(fetchedAt)} ${fmtTime(fetchedAt)}` : null;
+  const statusLine = status === "loading" ? /*#__PURE__*/React.createElement("span", {
+    className: "live-upd"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "dot"
+  }), " Fetching\u2026") : status === "error" ? /*#__PURE__*/React.createElement("span", {
+    className: "fetch-fail"
+  }, "\u26A0 Failed", retryIn !== null ? ` · retry in ${retryIn}s` : "", " \xB7 ", /*#__PURE__*/React.createElement("button", {
+    className: "link",
+    onClick: refreshRates
+  }, "Now")) : /*#__PURE__*/React.createElement("span", {
+    className: "fetch-ok"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "live-dot",
+    "aria-label": "Live"
+  }), " ", "BAJUS", fetchStamp ? ` · ${fetchStamp}` : "", retryIn !== null ? /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#5A6070",
+      marginLeft: 6,
+      fontSize: 11
+    }
+  }, "\u21BB ", retryIn, "s") : "");
+  return /*#__PURE__*/React.createElement("div", {
+    className: "po-wrap" + (mounted ? " mounted" : "")
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "glow",
+    "aria-hidden": "true"
+  }), /*#__PURE__*/React.createElement("header", {
+    className: "po-head"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "po-mark"
+  }, "Pearl Oasis"), /*#__PURE__*/React.createElement("div", {
+    className: "po-sub"
+  }, "Gold & Diamonds"), /*#__PURE__*/React.createElement("div", {
+    className: "header-rule"
+  }, /*#__PURE__*/React.createElement("span", null))), /*#__PURE__*/React.createElement("div", {
+    className: "tabs"
+  }, /*#__PURE__*/React.createElement("button", {
+    className: "tab" + (tab === "value" ? " on" : ""),
+    onClick: () => setTab("value")
+  }, "Value"), /*#__PURE__*/React.createElement("button", {
+    className: "tab" + (tab === "rate" ? " on" : ""),
+    onClick: () => setTab("rate")
+  }, "Rate"), /*#__PURE__*/React.createElement("button", {
+    className: "tab" + (tab === "convert" ? " on" : ""),
+    onClick: () => setTab("convert")
+  }, "Weight")), tab === "value" && /*#__PURE__*/React.createElement(AnimCard, {
+    tabKey: "value"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "Purity"), /*#__PURE__*/React.createElement(Seg, {
+    value: purity,
+    set: setPurity,
+    options: [{
+      v: "22K",
+      label: "22K"
+    }, {
+      v: "21K",
+      label: "21K"
+    }, {
+      v: "18K",
+      label: "18K"
+    }, {
+      v: "Sonaton",
+      label: "Sonaton"
+    }]
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "split mt"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "Weight"), /*#__PURE__*/React.createElement(Seg, {
+    value: wMode,
+    set: setWMode,
+    options: [{
+      v: "grams",
+      label: "Grams"
+    }, {
+      v: "trad",
+      label: "Bhori"
+    }]
+  })), wMode === "grams" ? /*#__PURE__*/React.createElement("input", {
+    className: "big-input mt8",
+    inputMode: "decimal",
+    value: g,
+    onChange: e => setG(e.target.value),
+    placeholder: "grams"
+  }) : /*#__PURE__*/React.createElement("div", {
+    className: "mt8"
+  }, /*#__PURE__*/React.createElement(Quad, {
+    fields: [["bhori", b, setB], ["ana", a, setA], ["roti", rr, setRr], ["point", p, setP]]
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "divider"
+  }), /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "Gold rate"), /*#__PURE__*/React.createElement(Seg, {
+    value: rateMode,
+    set: chooseRateMode,
+    options: [{
+      v: "live",
+      label: "Today's rate"
+    }, {
+      v: "manual",
+      label: "Enter manually"
+    }]
+  }), rateMode === "manual" ? /*#__PURE__*/React.createElement("input", {
+    className: "big-input mt8",
+    inputMode: "decimal",
+    value: rate,
+    onChange: e => setRate(e.target.value),
+    placeholder: "\u09F3 per gram"
+  }) : /*#__PURE__*/React.createElement("div", {
+    className: "live-box"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "live-box-header"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "live-rate"
+  }, "\u09F3 ", taka(liveRate), " ", /*#__PURE__*/React.createElement("span", {
+    className: "live-unit"
+  }, "per gram \xB7 ", purity)), /*#__PURE__*/React.createElement("button", {
+    className: "refresh-btn",
+    onClick: refreshRates,
+    disabled: status === "loading",
+    "aria-label": "Refresh rates",
+    title: "Refresh rates"
+  }, /*#__PURE__*/React.createElement("svg", {
+    width: "16",
+    height: "16",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2.2",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    style: {
+      display: "block",
+      animation: status === "loading" ? "spin 1s linear infinite" : "none"
+    }
+  }, /*#__PURE__*/React.createElement("path", {
+    d: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
+  }), /*#__PURE__*/React.createElement("path", {
+    d: "M21 3v5h-5"
+  })))), /*#__PURE__*/React.createElement("div", {
+    className: "live-meta"
+  }, statusLine, " \xB7 ", live.date)), !isSonaton && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    className: "divider"
+  }), /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "Bought from Pearl Oasis?"), /*#__PURE__*/React.createElement(Seg, {
+    value: fromPO ? "y" : "n",
+    set: x => setFromPO(x === "y"),
+    options: [{
+      v: "y",
+      label: "Yes"
+    }, {
+      v: "n",
+      label: "No"
+    }]
+  }), /*#__PURE__*/React.createElement("label", {
+    className: "lbl mt"
+  }, "What would you like to do?"), /*#__PURE__*/React.createElement(Seg, {
+    value: action,
+    set: setAction,
+    options: [{
+      v: "exchange",
+      label: "Exchange"
+    }, {
+      v: "cash",
+      label: "Cash Out"
+    }]
+  })), isSonaton && /*#__PURE__*/React.createElement("div", {
+    className: "divider"
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "result"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "r-cap"
+  }, "\u2726 ", isSonaton ? "Sonaton value" : action === "exchange" ? "Exchange value" : "Cash-out value"), /*#__PURE__*/React.createElement("div", {
+    className: "r-big"
+  }, "\u09F3 ", taka(est.value)), /*#__PURE__*/React.createElement("div", {
+    className: "r-note"
+  }, fmt(est.grams, 3), " g \xB7 \u09F3", taka(effRate), "/g \xB7 ", est.deduct, "% deducted", !isSonaton && action === "exchange" && fromPO ? " · loyalty rate" : "")), /*#__PURE__*/React.createElement("div", {
+    className: "notes"
+  }, !isSonaton && action === "exchange" && !fromPO && /*#__PURE__*/React.createElement("div", {
+    className: "note"
+  }, "A piece from Pearl Oasis exchanges on better terms \u2014 about \u09F3", taka(est.exchangePO - est.value), " more."), /*#__PURE__*/React.createElement("div", {
+    className: "note"
+  }, "We value the net gold weight only. Making charges, settings and stones aren't included."), /*#__PURE__*/React.createElement("div", {
+    className: "note"
+  }, "This is an estimate. Your final value is confirmed in store after the piece is assessed.")), /*#__PURE__*/React.createElement("div", {
+    className: "disclaimer-big"
+  }, "Estimate only")), tab === "rate" && /*#__PURE__*/React.createElement(AnimCard, {
+    tabKey: "rate"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "rate-head"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "rate-asof"
+  }, status === "ok" && /*#__PURE__*/React.createElement("span", {
+    className: "live-dot",
+    "aria-label": "Live",
+    style: {
+      marginRight: 8
+    }
+  }), "BAJUS \xB7 ", live.date, fetchStamp ? ` · ${fetchStamp}` : "", status === "error" && /*#__PURE__*/React.createElement("span", {
+    className: "fetch-fail",
+    style: {
+      marginLeft: 8
+    }
+  }, "\u26A0 failed \xB7 retrying\u2026"), status === "loading" && /*#__PURE__*/React.createElement("span", {
+    className: "live-upd",
+    style: {
+      marginLeft: 8
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "dot"
+  }))), /*#__PURE__*/React.createElement("button", {
+    className: "refresh-btn",
+    onClick: refreshRates,
+    disabled: status === "loading",
+    "aria-label": "Refresh rates",
+    title: "Refresh rates"
+  }, /*#__PURE__*/React.createElement("svg", {
+    width: "16",
+    height: "16",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2.2",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    style: {
+      display: "block",
+      animation: status === "loading" ? "spin 1s linear infinite" : "none"
+    }
+  }, /*#__PURE__*/React.createElement("path", {
+    d: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
+  }), /*#__PURE__*/React.createElement("path", {
+    d: "M21 3v5h-5"
+  })))), /*#__PURE__*/React.createElement("div", {
+    className: "rate-table"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "rate-row rate-row-head"
+  }, /*#__PURE__*/React.createElement("span", null, "Purity"), /*#__PURE__*/React.createElement("span", null, "Per gram"), /*#__PURE__*/React.createElement("span", null, "Per bhori")), [["22K", "k22"], ["21K", "k21"], ["18K", "k18"], ["Sonaton", "sonaton"]].map(([lab, key]) => /*#__PURE__*/React.createElement("div", {
+    className: "rate-row",
+    key: key
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "rate-pur"
+  }, lab), /*#__PURE__*/React.createElement("span", null, "\u09F3", taka(Math.round(live[key] / G_PER_BHORI))), /*#__PURE__*/React.createElement("span", null, "\u09F3", taka(live[key]))))), /*#__PURE__*/React.createElement("div", {
+    className: "divider"
+  }), /*#__PURE__*/React.createElement(GoldChart, {
+    liveK22: live.k22 || 0
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "disclaimer mt"
+  }, "BAJUS (Bangladesh Jewellers Association) \xB7 1 bhori = 11.664 g")), tab === "convert" && /*#__PURE__*/React.createElement(AnimCard, {
+    tabKey: "convert"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "Amount"), from === "g" ? /*#__PURE__*/React.createElement("input", {
+    className: "big-input",
+    inputMode: "decimal",
+    value: cval,
+    onChange: e => setCval(e.target.value),
+    placeholder: "0"
+  }) : /*#__PURE__*/React.createElement(Quad, {
+    fields: [["bhori", cb, setCb], ["ana", ca, setCa], ["roti", cr, setCr], ["point", cp, setCp]]
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "row2"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "From"), /*#__PURE__*/React.createElement("select", {
+    className: "sel",
+    value: from,
+    onChange: e => setFrom(e.target.value)
+  }, Object.keys(UNIT_LABEL).map(u => /*#__PURE__*/React.createElement("option", {
+    key: u,
+    value: u
+  }, UNIT_LABEL[u])))), /*#__PURE__*/React.createElement("button", {
+    className: "swap",
+    onClick: () => {
+      setFrom(to);
+      setTo(from);
+    },
+    "aria-label": "Swap units"
+  }, "\u21C4"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    className: "lbl"
+  }, "To"), /*#__PURE__*/React.createElement("select", {
+    className: "sel",
+    value: to,
+    onChange: e => setTo(e.target.value)
+  }, Object.keys(UNIT_LABEL).map(u => /*#__PURE__*/React.createElement("option", {
+    key: u,
+    value: u
+  }, UNIT_LABEL[u]))))), /*#__PURE__*/React.createElement("div", {
+    className: "trad"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "trad-cap"
+  }, "In traditional units"), /*#__PURE__*/React.createElement("div", {
+    className: "trad-grid"
+  }, [["bhori", conv.trad.bhori], ["ana", conv.trad.ana], ["roti", conv.trad.roti], ["point", conv.trad.point]].map(([u, v]) => /*#__PURE__*/React.createElement("div", {
+    key: u
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "tv"
+  }, v), /*#__PURE__*/React.createElement("span", {
+    className: "tu"
+  }, u)))), /*#__PURE__*/React.createElement("div", {
+    className: "trad-foot"
+  }, "= ", fmt(conv.grams, 3), " g")), /*#__PURE__*/React.createElement("div", {
+    className: "result",
+    style: {
+      marginTop: "20px"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "r-cap"
+  }, UNIT_LABEL[to]), /*#__PURE__*/React.createElement("div", {
+    className: "r-big"
+  }, fmt(conv.out, to === "g" ? 3 : 4)))), /*#__PURE__*/React.createElement(SocialBar, null));
+}
+ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
+</script>
+
+  <style>
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=Jost:wght@400;500;600&display=swap');
+*{box-sizing:border-box;}
+.po-wrap{position:relative;overflow:hidden;max-width:480px;margin:0 auto;padding:40px 20px 52px;font-family:'Jost',system-ui,sans-serif;color:#F0E8D5;background:radial-gradient(130% 55% at 70% -5%,#162060 0%,transparent 55%),radial-gradient(100% 40% at 0% 80%,#080E22 0%,transparent 55%),#0A1128;min-height:100vh;-webkit-font-smoothing:antialiased;opacity:0;transition:opacity .5s ease;}
+.po-wrap.mounted{opacity:1;}
+.glow{position:absolute;width:280px;height:280px;top:-60px;right:-100px;border-radius:50%;background:radial-gradient(circle,rgba(199,154,69,.13) 0%,transparent 70%);pointer-events:none;z-index:0;animation:glowFloat 13s ease-in-out infinite;}
+@keyframes glowFloat{0%,100%{transform:translateY(0) scale(1);}50%{transform:translateY(24px) scale(1.07);}}
+.po-head{position:relative;z-index:1;text-align:center;margin-bottom:30px;animation:fadeDown .7s cubic-bezier(.22,1,.36,1) both;}
+@keyframes fadeDown{from{opacity:0;transform:translateY(-16px);}to{opacity:1;transform:none;}}
+.po-mark{font-family:'Cormorant Garamond',serif;font-size:clamp(40px,11vw,52px);font-weight:700;line-height:1;letter-spacing:1px;background:linear-gradient(135deg,#C79A45 0%,#F0C45A 35%,#FFE08A 65%,#F0C45A 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;filter:drop-shadow(0 2px 28px rgba(255,210,90,.65));}
+.po-sub{font-size:11px;letter-spacing:6px;color:#BDB09A;text-transform:uppercase;margin-top:11px;font-weight:500;}
+.header-rule{display:flex;align-items:center;justify-content:center;margin-top:16px;}
+.header-rule span{display:block;width:84px;height:1px;background:linear-gradient(90deg,transparent,#C79A45,transparent);animation:ruleExpand .9s .4s cubic-bezier(.22,1,.36,1) both;}
+@keyframes ruleExpand{from{width:0;opacity:0;}to{width:84px;opacity:1;}}
+.tabs{position:relative;z-index:1;display:flex;justify-content:center;gap:34px;margin-bottom:26px;border-bottom:1px solid #1E3060;animation:fadeDown .7s .1s cubic-bezier(.22,1,.36,1) both;}
+.tab{border:0;background:transparent;padding:0 2px 14px;margin-bottom:-1px;font-size:14px;font-weight:500;letter-spacing:1.5px;text-transform:uppercase;color:#7A7060;cursor:pointer;border-bottom:2px solid transparent;transition:color .25s ease,border-color .25s ease;font-family:inherit;}
+.tab:hover{color:#C79A45;}
+.tab.on{color:#E7C46B;border-bottom-color:#C79A45;font-weight:600;}
+.card{position:relative;z-index:1;background:#0D1535;border:1px solid #1E3060;border-radius:18px;padding:28px 26px;box-shadow:0 18px 52px rgba(0,0,0,.55),inset 0 1px 0 rgba(231,196,107,.07);}
+.card-enter{animation:cardIn .4s cubic-bezier(.22,1,.36,1) both;}
+@keyframes cardIn{from{opacity:0;transform:translateY(12px);}to{opacity:1;transform:none;}}
+.lbl{display:block;font-family:'Cormorant Garamond',serif;font-size:23px;font-weight:600;letter-spacing:.3px;color:#E7C46B;margin-bottom:14px;line-height:1.1;}
+.mt{margin-top:28px;}
+.mt8{margin-top:12px;}
+.big-input{width:100%;border:1px solid #1E3060;border-radius:12px;padding:16px 18px;font-size:26px;font-weight:500;color:#E7C46B;background:#090F20;outline:none;font-variant-numeric:tabular-nums;transition:border-color .2s ease,box-shadow .2s ease;font-family:inherit;}
+.big-input::placeholder{color:#2A3858;}
+.big-input:focus{border-color:#C79A45;box-shadow:0 0 0 3px rgba(199,154,69,.18);}
+.row2{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:end;margin-top:22px;}
+.sel{width:100%;border:1px solid #1E3060;border-radius:12px;padding:15px 13px;font-size:17px;font-weight:500;color:#E7C46B;background:#090F20;outline:none;-webkit-appearance:none;appearance:none;transition:border-color .2s ease;font-family:inherit;}
+.sel:focus{border-color:#C79A45;}
+.sel option{background:#0D1535;color:#F0E8D5;}
+.swap{border:1px solid #1E3060;background:#090F20;color:#C79A45;border-radius:12px;width:50px;height:52px;font-size:22px;cursor:pointer;transition:background .2s,color .2s,transform .3s;}
+.swap:hover{background:#C79A45;color:#090F20;border-color:#C79A45;transform:rotate(180deg);}
+.seg{display:flex;gap:0;background:#090F20;padding:4px;border-radius:11px;position:relative;}
+.seg-pill{position:absolute;top:4px;bottom:4px;left:4px;background:linear-gradient(135deg,#8A5E15,#B5841E 38%,#C79A45 68%,#9D6D18);border-radius:8px;box-shadow:0 2px 12px rgba(199,154,69,.4),inset 0 1px 0 rgba(255,222,140,.28);transition:transform .28s cubic-bezier(.4,0,.2,1),width .28s cubic-bezier(.4,0,.2,1);pointer-events:none;z-index:0;}
+.seg-btn{flex:1;border:0;background:transparent;padding:13px 4px;border-radius:8px;font-size:15px;font-weight:500;color:#3A4A7A;cursor:pointer;white-space:nowrap;letter-spacing:.3px;transition:color .2s;font-family:inherit;position:relative;z-index:1;}
+.seg-btn.on{color:#0A1128;font-weight:700;}
+.seg-btn:hover:not(.on){color:#C79A45;}
+.split{display:flex;justify-content:space-between;align-items:center;gap:12px;}
+.split .lbl{margin-bottom:0;}
+.split .seg{flex:0 0 168px;}
+.quad{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;}
+.qin{width:100%;border:1px solid #1E3060;border-radius:10px;padding:14px 4px;font-size:21px;font-weight:500;text-align:center;color:#E7C46B;background:#090F20;outline:none;font-variant-numeric:tabular-nums;transition:border-color .2s,box-shadow .2s;font-family:inherit;}
+.qin::placeholder{color:#2A3858;}
+.qin:focus{border-color:#C79A45;box-shadow:0 0 0 3px rgba(199,154,69,.18);}
+.quad .qu{display:block;text-align:center;font-size:11px;color:#7A7060;margin-top:8px;letter-spacing:.6px;text-transform:uppercase;}
+.live-box{margin-top:12px;border:1px solid #1E3060;border-radius:12px;background:#090F20;padding:18px;min-height:62px;}
+.live-rate{font-family:'Cormorant Garamond',serif;font-size:32px;font-weight:600;color:#E7C46B;font-variant-numeric:tabular-nums;line-height:1;}
+.live-unit{font-family:'Jost',sans-serif;font-size:13.5px;font-weight:500;color:#BDB09A;letter-spacing:.3px;}
+.live-meta{font-size:12.5px;color:#BDB09A;margin-top:10px;letter-spacing:.2px;}
+.live-upd{color:#A8D4E8;font-weight:500;display:inline-flex;align-items:center;gap:7px;}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#4CAF7D;vertical-align:middle;animation:livePulse 2.4s ease-in-out infinite;}@keyframes livePulse{0%,100%{opacity:.3;transform:scale(.85);}50%{opacity:1;transform:scale(1.15);}}
+.live-box-header{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.refresh-btn{background:none;border:1px solid #1E3060;border-radius:8px;color:#BDB09A;cursor:pointer;width:32px;height:32px;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:color .2s,border-color .2s,background .2s;padding:0;}
+.refresh-btn:hover:not(:disabled){color:#C79A45;border-color:#C79A45;background:rgba(199,154,69,.08);}
+.refresh-btn:disabled{opacity:.4;cursor:default;}
+@keyframes spin{to{transform:rotate(360deg);}}
+.disclaimer-big{margin-top:28px;font-family:'Cormorant Garamond',serif;font-size:22px;font-weight:600;background:linear-gradient(135deg,#C79A45 0%,#F0C45A 50%,#C79A45 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;text-align:center;letter-spacing:3px;text-transform:uppercase;opacity:.7;}
+.fetch-ok{color:#7FC99A;font-weight:500;}
+.fetch-fail{color:#E8907A;font-weight:500;}
+.dot{width:8px;height:8px;border-radius:50%;background:#A8D4E8;display:inline-block;animation:pulse 1.1s ease-in-out infinite;}
+@keyframes pulse{0%,100%{opacity:.25;transform:scale(.8);}50%{opacity:1;transform:scale(1.15);}}
+.link{border:0;background:none;color:#C79A45;font-weight:600;cursor:pointer;padding:0;font-size:inherit;text-decoration:underline;text-underline-offset:2px;font-family:inherit;transition:color .15s;}
+.link:hover{color:#E7C46B;}
+.result{border-radius:16px;padding:28px 24px;margin-top:32px;text-align:center;background:linear-gradient(170deg,#080E22 0%,#0A1128 100%);border:1px solid rgba(199,154,69,.4);box-shadow:inset 0 1px 0 rgba(231,196,107,.13),0 10px 36px rgba(0,0,0,.55);position:relative;overflow:hidden;}
+.result::before{content:"";position:absolute;left:24px;right:24px;top:0;height:1px;background:linear-gradient(90deg,transparent,#C79A45,transparent);}
+.r-cap{font-size:11px;letter-spacing:2.4px;text-transform:uppercase;color:#BDB09A;margin-bottom:12px;font-family:'Jost',sans-serif;}
+.r-big{font-family:'Cormorant Garamond',serif;font-size:clamp(40px,11vw,54px);font-weight:700;color:#E7C46B;font-variant-numeric:tabular-nums;line-height:1.05;letter-spacing:.5px;text-shadow:0 2px 28px rgba(231,196,107,.32);}
+.r-note{font-size:13px;color:#BDB09A;margin-top:13px;letter-spacing:.2px;}
+.divider{border-top:1px solid #1E3060;margin:26px 0;}
+.notes{margin-top:22px;padding-top:20px;border-top:1px solid #1E3060;}
+.note{position:relative;padding-left:16px;font-size:13px;line-height:1.7;color:#BDB09A;margin-bottom:10px;letter-spacing:.1px;}
+.note:last-child{margin-bottom:0;}
+.note::before{content:"";position:absolute;left:0;top:9px;width:4px;height:4px;border-radius:50%;background:#C79A45;}
+.disclaimer{margin-top:22px;font-size:11.5px;color:#7A7060;text-align:center;line-height:1.6;letter-spacing:.4px;}
+.disclaimer.mt{margin-top:18px;}
+.rate-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;}
+.rate-asof{font-size:13px;color:#BDB09A;letter-spacing:.4px;}
+.rate-flag{font-size:12.5px;color:#A8D4E8;background:rgba(168,212,232,.08);border:1px solid rgba(168,212,232,.22);border-radius:10px;padding:11px 13px;margin-bottom:16px;line-height:1.5;}
+.rate-table{border:1px solid #1E3060;border-radius:12px;overflow:hidden;}
+.rate-row{display:grid;grid-template-columns:1fr 1fr 1.25fr;padding:16px;font-size:15.5px;align-items:center;border-bottom:1px solid #0F1530;}
+.rate-row:last-child{border-bottom:0;}
+.rate-row span+span{text-align:right;}
+.rate-row-head{background:#090F20;font-size:11.5px;letter-spacing:1px;text-transform:uppercase;color:#7A7060;padding:12px 16px;}
+.rate-pur{font-weight:600;color:#E7C46B;}
+.rate-row span:not(.rate-pur){color:#BDB09A;font-variant-numeric:tabular-nums;}
+.trad{margin-top:26px;}
+.trad-cap{font-size:11px;letter-spacing:1.6px;text-transform:uppercase;color:#BDB09A;text-align:center;margin-bottom:18px;font-family:'Jost',sans-serif;}
+.trad-grid{display:grid;grid-template-columns:repeat(4,1fr);}
+.trad-grid>div{text-align:center;border-right:1px solid #1E3060;}
+.trad-grid>div:last-child{border-right:0;}
+.trad-grid .tv{display:block;font-family:'Cormorant Garamond',serif;font-size:34px;font-weight:600;color:#E7C46B;font-variant-numeric:tabular-nums;}
+.trad-grid .tu{display:block;font-size:11px;color:#7A7060;letter-spacing:1px;margin-top:6px;text-transform:uppercase;}
+.trad-foot{text-align:center;font-size:13.5px;color:#BDB09A;margin-top:20px;letter-spacing:.3px;}
+.social-bar{position:relative;z-index:1;display:flex;justify-content:center;align-items:center;gap:20px;margin-top:40px;padding-top:30px;border-top:1px solid #1E3060;}
+.social-btn{display:flex;align-items:center;justify-content:center;width:74px;height:74px;border-radius:20px;color:#fff;text-decoration:none;transition:transform .3s cubic-bezier(.22,1,.36,1),box-shadow .3s;box-shadow:0 6px 22px rgba(0,0,0,.5);flex-shrink:0;animation:socialBounce .6s cubic-bezier(.22,1,.36,1) both;}
+.social-btn:nth-child(1){animation-delay:.05s;}
+.social-btn:nth-child(2){animation-delay:.15s;}
+.social-btn:nth-child(3){animation-delay:.25s;}
+@keyframes socialBounce{from{opacity:0;transform:translateY(18px) scale(.88);}to{opacity:1;transform:none;}}
+.social-btn:hover{transform:translateY(-6px) scale(1.08);box-shadow:0 14px 34px rgba(0,0,0,.55);}
+.social-ig{background:linear-gradient(135deg,#f09433 0%,#e6683c 25%,#dc2743 50%,#cc2366 75%,#bc1888 100%);}
+.chart-wrap{margin-top:4px;}
+.chart-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;}
+.chart-title{font-size:11.5px;letter-spacing:.8px;text-transform:uppercase;color:#7A7060;}
+.chart-tooltip-val{font-size:12.5px;color:#E7C46B;font-variant-numeric:tabular-nums;}
+.chart-tooltip-val strong{font-family:'Cormorant Garamond',serif;font-size:15px;}
+@media(max-width:380px){
+  .po-wrap{padding:28px 14px 44px;}
+  .card{padding:22px 16px;}
+  .big-input{font-size:22px;padding:14px;}
+  .qin{font-size:18px;padding:11px 3px;}
+  .seg-btn{font-size:13.5px;padding:11px 3px;}
+  .tabs{gap:22px;}
+  .trad-grid .tv{font-size:28px;}
+  .rate-row{font-size:14px;padding:12px 10px;}
+  .lbl{font-size:19px;}
+  .split .seg{flex:0 0 150px;}
+  .social-btn{width:66px;height:66px;border-radius:16px;}
+  .social-bar{gap:14px;}
+  .po-mark{font-size:clamp(34px,10vw,44px);}
+}
+@media(prefers-reduced-motion:reduce){
+  *{animation-duration:.001ms !important;transition-duration:.001ms !important;}
+}
+  </style>
+</body>
+</html>
